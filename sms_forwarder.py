@@ -25,7 +25,9 @@ class SMSForwarder:
         self.processed_sms = set()  # 已处理短信的ID集合
         self.sms_timestamps = {}  # 短信处理时间戳
         self.processed_sms_file = 'processed_sms.json'  # 已处理短信的持久化文件
+        self.own_phone_number = None  # 本机号码
         self.load_processed_sms()  # 启动时加载已处理的短信记录
+        self.get_own_phone_number()  # 获取本机号码
         
     def setup_logging(self):
         """设置日志"""
@@ -88,6 +90,30 @@ class SMSForwarder:
             self.logger.error(f"加载已处理短信记录失败: {e}")
             self.processed_sms = set()
             self.sms_timestamps = {}
+            
+    def get_own_phone_number(self):
+        """获取本机号码"""
+        try:
+            # 尝试从配置文件中获取转发号码作为可能的本机号码
+            configured_numbers = self.config.get('phone_numbers', [])
+            if configured_numbers:
+                self.own_phone_number = configured_numbers[0]
+                self.logger.info(f"从配置文件获取可能的本机号码: {self.own_phone_number}")
+                return
+                
+            # 如果配置文件中没有，尝试从联系人列表中获取
+            result = subprocess.run(['termux-contact-list'], capture_output=True, text=True, timeout=10)
+            if result.returncode == 0:
+                contacts = json.loads(result.stdout)
+                for contact in contacts:
+                    if contact.get('name') == "Z.D. Chen":
+                        self.own_phone_number = contact.get('number')
+                        self.logger.info(f"从联系人获取本机号码: {self.own_phone_number}")
+                        return
+                        
+            self.logger.warning("无法获取本机号码，将仅通过短信类型过滤自己发送的短信")
+        except Exception as e:
+            self.logger.error(f"获取本机号码失败: {e}")
         
     def load_config(self):
         """加载配置文件"""
@@ -119,9 +145,19 @@ class SMSForwarder:
         """获取短信"""
         try:
             # 使用termux-sms-list获取短信 (新的命令替换旧的termux-sms-inbox)
-            result = subprocess.run(['termux-sms-list', '--message-limit=10'], capture_output=True, text=True, timeout=10)
+            # 同时获取收件箱和发件箱的短信
+            result = subprocess.run(['termux-sms-list', '--message-limit=20'], capture_output=True, text=True, timeout=10)
             if result.returncode == 0:
-                return json.loads(result.stdout)
+                all_sms = json.loads(result.stdout)
+                
+                # 获取已发送的短信，以便能够识别自己发送的短信
+                sent_result = subprocess.run(['termux-sms-list', '--message-selection="type == 2"', '--message-limit=10'], capture_output=True, text=True, timeout=10)
+                if sent_result.returncode == 0:
+                    sent_sms = json.loads(sent_result.stdout)
+                    # 将已发送短信也加入列表
+                    all_sms.extend(sent_sms)
+                
+                return all_sms
             else:
                 # Check if it's a permission error
                 error_output = result.stderr.lower()
@@ -131,7 +167,7 @@ class SMSForwarder:
                 elif "no such file" in error_output or "not found" in error_output:
                     self.logger.error("获取短信失败: 未找到termux-sms-list命令。请确保已安装termux-api包。")
                 elif "replaced by termux-sms-list" in result.stderr:
-                    self.logger.error("获取短信失败: termux-sms-inbox命令已被弃用，请使用termux-sms-list。")
+                    self.logger.error("获取短信失败: termux-sms-list命令已被弃用，请使用termux-sms-list。")
                 else:
                     self.logger.error(f"获取短信失败: {result.stderr}")
                 return []
@@ -257,6 +293,42 @@ class SMSForwarder:
                     
                     # 检查是否包含关键字
                     if self.check_keywords(sms):
+                        # 检查是否是自己发送的短信
+                        sender_number = sms.get('sender', '')
+                        # 处理号码格式，去除可能的国家代码前缀
+                        clean_sender_number = sender_number.replace('+86', '').replace('-', '').replace(' ', '')
+                        clean_own_number = self.own_phone_number.replace('+86', '').replace('-', '').replace(' ', '') if self.own_phone_number else None
+                        
+                        # 检查短信类型是否为已发送
+                        message_type = sms.get('type', 1)  # 1 = inbox, 2 = sent
+                        
+                        # 检查是否为本机发送的短信
+                        is_own_sms = False
+                        
+                        # 最可靠的判断方式：短信类型为已发送 (type=2)
+                        if message_type == 2:
+                            is_own_sms = True
+                        # 检查发件人是否为 "You" (这表示是自己发送的短信)
+                        elif sender_number == "You":
+                            is_own_sms = True
+                        # 检查发件人是否为本机号码（如果已知）
+                        elif self.own_phone_number and (sender_number == self.own_phone_number or 
+                                                      clean_sender_number == clean_own_number):
+                            is_own_sms = True
+                        # 检查是否包含转发标记且发件人为本机号码或"You"
+                        elif "【短信转发】" in sms.get('body', '') and (sender_number == "You" or 
+                                (self.own_phone_number and (sender_number == self.own_phone_number or 
+                                clean_sender_number == clean_own_number))):
+                            is_own_sms = True
+                            
+                        if is_own_sms:
+                            self.logger.info(f"跳过自己发送的短信: {sms.get('body', '')[:50]}...")
+                            # 标记为已处理以避免重复检查
+                            self.processed_sms.add(sms_id)
+                            self.sms_timestamps[sms_id] = time.time()
+                            self.save_processed_sms()  # 保存已处理短信记录
+                            continue
+                        
                         # 格式化消息
                         formatted_msg = self.format_message(sms)
                         
