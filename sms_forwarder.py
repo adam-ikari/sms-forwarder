@@ -22,6 +22,10 @@ class SMSForwarder:
         self.config_file = config_file
         self.setup_logging()  # 先设置日志
         self.load_config()
+        self.processed_sms = set()  # 已处理短信的ID集合
+        self.sms_timestamps = {}  # 短信处理时间戳
+        self.processed_sms_file = 'processed_sms.json'  # 已处理短信的持久化文件
+        self.load_processed_sms()  # 启动时加载已处理的短信记录
         
     def setup_logging(self):
         """设置日志"""
@@ -34,6 +38,56 @@ class SMSForwarder:
             ]
         )
         self.logger = logging.getLogger(__name__)
+        
+    def load_processed_sms(self):
+        """加载已处理的短信记录"""
+        try:
+            if os.path.exists(self.processed_sms_file):
+                with open(self.processed_sms_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    self.processed_sms = set(data.get('processed_sms', []))
+                    self.sms_timestamps = data.get('sms_timestamps', {})
+                    # 转换时间戳字符串为浮点数
+                    for key in self.sms_timestamps:
+                        self.sms_timestamps[key] = float(self.sms_timestamps[key])
+                self.logger.info(f"已加载 {len(self.processed_sms)} 条已处理短信记录")
+            else:
+                self.logger.info("未找到已处理短信记录文件，将创建新文件")
+        except Exception as e:
+            self.logger.error(f"加载已处理短信记录失败: {e}")
+            self.processed_sms = set()
+            self.sms_timestamps = {}
+            
+    def save_processed_sms(self):
+        """保存已处理的短信记录"""
+        try:
+            data = {
+                'processed_sms': list(self.processed_sms),
+                'sms_timestamps': self.sms_timestamps
+            }
+            with open(self.processed_sms_file, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.logger.error(f"保存已处理短信记录失败: {e}")
+        
+    def load_processed_sms(self):
+        """加载已处理的短信记录"""
+        try:
+            if os.path.exists(self.processed_sms_file):
+                with open(self.processed_sms_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    self.processed_sms = set(data.get('processed_sms', []))
+                    self.sms_timestamps = data.get('sms_timestamps', {})
+                    # 转换时间戳为浮点数
+                    for key in self.sms_timestamps:
+                        self.sms_timestamps[key] = float(self.sms_timestamps[key])
+                self.logger.info(f"已加载 {len(self.processed_sms)} 条已处理短信记录")
+            else:
+                self.logger.info("未找到已处理短信记录文件，将创建新文件")
+        except Exception as e:
+            self.logger.error(f"加载已处理短信记录失败: {e}")
+            self.processed_sms = set()
+            self.sms_timestamps = {}
         
     def load_config(self):
         """加载配置文件"""
@@ -64,15 +118,28 @@ class SMSForwarder:
     def get_sms(self):
         """获取短信"""
         try:
-            # 使用termux-sms-inbox获取短信
-            result = subprocess.run(['termux-sms-inbox'], capture_output=True, text=True, timeout=10)
+            # 使用termux-sms-list获取短信 (新的命令替换旧的termux-sms-inbox)
+            result = subprocess.run(['termux-sms-list', '--message-limit=10'], capture_output=True, text=True, timeout=10)
             if result.returncode == 0:
                 return json.loads(result.stdout)
             else:
-                self.logger.error(f"获取短信失败: {result.stderr}")
+                # Check if it's a permission error
+                error_output = result.stderr.lower()
+                if "permission" in error_output or "denied" in error_output:
+                    self.logger.error("获取短信失败: 权限被拒绝。请确保Termux:API应用已安装并授予SMS权限。")
+                    self.logger.error("请在Android设置中找到Termux:API应用，手动授予SMS相关权限。")
+                elif "no such file" in error_output or "not found" in error_output:
+                    self.logger.error("获取短信失败: 未找到termux-sms-list命令。请确保已安装termux-api包。")
+                elif "replaced by termux-sms-list" in result.stderr:
+                    self.logger.error("获取短信失败: termux-sms-inbox命令已被弃用，请使用termux-sms-list。")
+                else:
+                    self.logger.error(f"获取短信失败: {result.stderr}")
                 return []
         except subprocess.TimeoutExpired:
             self.logger.error("获取短信超时")
+            return []
+        except FileNotFoundError:
+            self.logger.error("获取短信失败: 未找到termux-sms-list命令。请确保已安装termux-api包。")
             return []
         except Exception as e:
             self.logger.error(f"获取短信异常: {e}")
@@ -88,11 +155,15 @@ class SMSForwarder:
         
     def format_message(self, message):
         """格式化短信内容"""
+        # 获取短信收到时间，如果没有则使用当前时间
+        received_time = message.get('received', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        
         formatted = self.config['forward_format'].format(
-            time=datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            time=datetime.now().strftime('%Y-%m-%d %H:%M:%S'),  # 转发时间
             sender=message.get('sender', '未知'),
             content=message.get('body', ''),
-            number=message.get('number', '')
+            number=message.get('number', ''),
+            received_time=received_time  # 短信接收时间
         )
         return formatted
         
@@ -138,12 +209,52 @@ class SMSForwarder:
         self.logger.info("短信转发程序启动")
         self.logger.info(f"监听关键字: {', '.join(self.config['keywords'])}")
         
+        # Track consecutive failures to provide better error messages
+        consecutive_failures = 0
+        max_consecutive_failures = 3
+        
         while True:
             try:
                 # 获取所有短信
                 sms_list = self.get_sms()
                 
+                # Check if we're consistently failing to get SMS
+                if not sms_list:
+                    consecutive_failures += 1
+                    if consecutive_failures == max_consecutive_failures:
+                        self.logger.warning("连续多次无法获取短信，请检查:")
+                        self.logger.warning("1. Termux:API应用是否已安装")
+                        self.logger.warning("2. Termux:API应用是否已授予SMS权限")
+                        self.logger.warning("3. 在Android设置中手动授予SMS权限")
+                        self.logger.warning("4. 重启Termux应用后重试")
+                        consecutive_failures = 0  # Reset counter
+                else:
+                    consecutive_failures = 0  # Reset on success
+                
                 for sms in sms_list:
+                    sms_id = sms.get('_id', None)
+                    if sms_id is None:
+                        continue  # 无法获取短信ID，跳过
+                    
+                    # 检查是否已处理过该短信
+                    if sms_id in self.processed_sms:
+                        continue  # 已处理过，跳过
+                    
+                    # 检查短信是否在5分钟内
+                    received_time_str = sms.get('received', '')
+                    if received_time_str:
+                        try:
+                            received_time = datetime.strptime(received_time_str, '%Y-%m-%d %H:%M:%S')
+                            current_time = datetime.now()
+                            time_diff = current_time - received_time
+                            
+                            # 如果短信超过5分钟，则跳过
+                            if time_diff.total_seconds() > 300:  # 300秒 = 5分钟
+                                continue
+                        except ValueError:
+                            # 如果时间格式不正确，跳过此短信
+                            continue
+                    
                     # 检查是否包含关键字
                     if self.check_keywords(sms):
                         # 格式化消息
@@ -151,9 +262,24 @@ class SMSForwarder:
                         
                         # 转发消息
                         if self.forward_message(formatted_msg):
+                            # 标记为已处理
+                            self.processed_sms.add(sms_id)
+                            self.sms_timestamps[sms_id] = time.time()
+                            self.save_processed_sms()  # 保存已处理短信记录
                             self.logger.info(f"成功转发短信: {sms.get('body', '')[:50]}...")
                         else:
                             self.logger.error(f"转发失败: {sms.get('body', '')[:50]}...")
+                
+                # 清理超过5分钟的已处理短信记录，防止内存泄漏
+                current_time = time.time()
+                expired_sms = []
+                for sms_id, timestamp in self.sms_timestamps.items():
+                    if current_time - timestamp > 300:  # 5分钟
+                        expired_sms.append(sms_id)
+                
+                for sms_id in expired_sms:
+                    self.sms_timestamps.pop(sms_id, None)
+                    self.processed_sms.discard(sms_id)
                 
                 # 等待指定时间后再次检查
                 time.sleep(self.config['polling_interval'])

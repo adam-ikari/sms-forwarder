@@ -19,5 +19,12 @@ if ! python -c "import requests" &> /dev/null; then
     exit 1
 fi
 
+# 提醒用户检查权限
+echo "请确保已执行以下步骤:"
+echo "1. 安装了Termux:API应用"
+echo "2. 在Android设置中为Termux:API应用授予SMS权限"
+echo "3. 如果仍然无法获取短信，请重启Termux应用"
+echo ""
+
 # 启动程序
 python sms_forwarder.py
