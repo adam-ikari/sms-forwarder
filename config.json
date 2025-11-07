@@ -1,0 +1,7 @@
+{
+  "keywords": ["验证码", "验证", "通知", "重要", "银行", "交易"],
+  "forward_format": "【短信转发】时间: {time} | 发件人: {sender} | 内容: {content}",
+  "webhook_url": "",
+  "phone_numbers": [],
+  "polling_interval": 5
+}
